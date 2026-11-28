@@ -25,7 +25,7 @@ See [basic26.h](src/basic26.h) for more information.
 
 ## Building
 
-BASIC26 uses the Zig build system. You need [Zig 0.16.0](https://ziglang.org/download/) or later.
+BASIC26 uses the Zig build system. You need [Zig 0.17.1](https://ziglang.org/download/) or later.
 
 ```bash
 # Build the static and dynamic libraries

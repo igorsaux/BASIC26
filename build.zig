@@ -182,7 +182,7 @@ pub fn build(b: *std.Build) void {
                 .root_module = b.createModule(.{
                     .root_source_file = b.path("examples/is_prime.zig"),
                     .target = wasm_target,
-                    .optimize = .ReleaseFast,
+                    .optimize = .fast,
                     .strip = true,
                 }),
             });
