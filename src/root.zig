@@ -247,10 +247,254 @@ const Strings = struct {
     }
 };
 
+const ArithmeticOp = enum { add, sub, mul };
+
+inline fn executeArithmetic(state: *State, comptime op: ArithmeticOp) ?ExecuteError {
+    const use_asm = builtin.cpu.arch == .aarch64 and
+        @sizeOf(c.basic26_Value) == 16 and
+        @offsetOf(c.basic26_Value, "type") == 0 and
+        @offsetOf(c.basic26_Value, "as") == 8;
+
+    if (comptime use_asm) {
+        if (state.sp >= 2) {
+            const int_instruction = switch (op) {
+                .add => "add",
+                .sub => "sub",
+                .mul => "mul",
+            };
+            const ok = asm volatile (
+                \\ldr x9, [%[sp]]
+                \\sub x9, x9, #2
+                \\lsl x11, x9, #4
+                \\add x10, %[stack], x11
+                \\ldr w11, [x10]
+                \\cmp w11, #1
+                \\b.ne 1f
+                \\ldr w11, [x10, #16]
+                \\cmp w11, #1
+                \\b.ne 1f
+                \\ldr x11, [x10, #8]
+                \\ldr x12, [x10, #24]
+                ++ "\n" ++ int_instruction ++
+                \\ x11, x11, x12
+                \\str x11, [x10, #8]
+                \\add x9, x9, #1
+                \\str x9, [%[sp]]
+                \\mov %[ok], #1
+                \\b 2f
+                \\1:
+                \\mov %[ok], #0
+                \\2:
+                : [ok] "=&r" (-> usize),
+                : [sp] "r" (&state.sp),
+                  [stack] "r" (&state.stack),
+                : .{ .x9 = true, .x10 = true, .x11 = true, .x12 = true, .memory = true });
+
+            if (ok != 0) {
+                return null;
+            }
+        }
+    }
+
+    const rhs = state.pop() orelse {
+        return ExecuteError.StackUnderflow;
+    };
+    const lhs = state.pop() orelse {
+        return ExecuteError.StackUnderflow;
+    };
+
+    if (lhs.type == c.BASIC26_VALUE_TYPE_INT and rhs.type == c.BASIC26_VALUE_TYPE_INT) {
+        const value = switch (op) {
+            .add => lhs.as.int_val +% rhs.as.int_val,
+            .sub => lhs.as.int_val -% rhs.as.int_val,
+            .mul => lhs.as.int_val *% rhs.as.int_val,
+        };
+
+        state.push(Value.fromInt(value)) catch {
+            return ExecuteError.StackOverflow;
+        };
+    } else if (lhs.type == c.BASIC26_VALUE_TYPE_FLOAT and rhs.type == c.BASIC26_VALUE_TYPE_FLOAT) {
+        const value = switch (op) {
+            .add => lhs.as.float_val + rhs.as.float_val,
+            .sub => lhs.as.float_val - rhs.as.float_val,
+            .mul => lhs.as.float_val * rhs.as.float_val,
+        };
+
+        state.push(Value.fromFloat(value)) catch {
+            return ExecuteError.StackOverflow;
+        };
+    } else {
+        return ExecuteError.TypeMismatch;
+    }
+
+    return null;
+}
+
+inline fn executeFusedAdd(state: *State, ops: []const c.basic26_Op, ip: usize) bool {
+    const use_asm = builtin.cpu.arch == .aarch64 and
+        @sizeOf(c.basic26_Value) == 16 and
+        @offsetOf(c.basic26_Value, "type") == 0 and
+        @offsetOf(c.basic26_Value, "as") == 8;
+
+    if (comptime !use_asm) {
+        return false;
+    }
+
+    if (ops.len - ip < 4 or
+        (ops[ip + 1].code != c.BASIC26_OPCODE_LOAD and ops[ip + 1].code != c.BASIC26_OPCODE_PUSH_INT) or
+        ops[ip + 2].code != c.BASIC26_OPCODE_ADD or
+        ops[ip + 3].code != c.BASIC26_OPCODE_STORE or
+        state.sp + 2 > state.stack.len)
+    {
+        return false;
+    }
+
+    const lhs_id = ops[ip].imm.as_symbol;
+    const dst_id = ops[ip + 3].imm.as_symbol;
+    const vars = state.vars.items;
+
+    if (lhs_id >= vars.len or dst_id >= vars.len) {
+        return false;
+    }
+
+    const lhs = &vars[lhs_id];
+    const dst = &vars[dst_id];
+
+    if (lhs.type != c.BASIC26_VALUE_TYPE_INT or dst.type == c.BASIC26_VALUE_TYPE_FORCE_32BIT) {
+        return false;
+    }
+
+    var rhs_value = ops[ip + 1].imm.as_int;
+
+    if (ops[ip + 1].code == c.BASIC26_OPCODE_LOAD) {
+        const rhs_id = ops[ip + 1].imm.as_symbol;
+
+        if (rhs_id >= vars.len) {
+            return false;
+        }
+
+        const rhs = &vars[rhs_id];
+
+        if (rhs.type != c.BASIC26_VALUE_TYPE_INT) {
+            return false;
+        }
+
+        rhs_value = rhs.as.int_val;
+    }
+
+    asm volatile (
+        \\ldr x9, [%[lhs], #8]
+        \\add x9, x9, %[rhs]
+        \\mov w10, #1
+        \\str w10, [%[dst]]
+        \\str x9, [%[dst], #8]
+        :
+        : [lhs] "r" (lhs),
+          [rhs] "r" (rhs_value),
+          [dst] "r" (dst),
+        : .{ .x9 = true, .x10 = true, .memory = true });
+
+    return true;
+}
+
+inline fn executeFusedMove(state: *State, ops: []const c.basic26_Op, ip: usize) bool {
+    const use_asm = builtin.cpu.arch == .aarch64 and
+        @sizeOf(c.basic26_Value) == 16 and
+        @offsetOf(c.basic26_Value, "type") == 0 and
+        @offsetOf(c.basic26_Value, "as") == 8;
+
+    if (comptime !use_asm) {
+        return false;
+    }
+
+    if (ops.len - ip < 2 or
+        ops[ip + 1].code != c.BASIC26_OPCODE_STORE or
+        state.sp >= state.stack.len)
+    {
+        return false;
+    }
+
+    const src_id = ops[ip].imm.as_symbol;
+    const dst_id = ops[ip + 1].imm.as_symbol;
+    const vars = state.vars.items;
+
+    if (src_id >= vars.len or dst_id >= vars.len) {
+        return false;
+    }
+
+    const src = &vars[src_id];
+    const dst = &vars[dst_id];
+
+    if (src.type == c.BASIC26_VALUE_TYPE_FORCE_32BIT or dst.type == c.BASIC26_VALUE_TYPE_FORCE_32BIT) {
+        return false;
+    }
+
+    asm volatile (
+        \\ldr w9, [%[src]]
+        \\ldr x10, [%[src], #8]
+        \\str w9, [%[dst]]
+        \\str x10, [%[dst], #8]
+        :
+        : [src] "r" (src),
+          [dst] "r" (dst),
+        : .{ .x9 = true, .x10 = true, .memory = true });
+
+    return true;
+}
+
+inline fn executeFusedLessThanJump(state: *State, ops: []const c.basic26_Op, ip: usize) ?usize {
+    const use_asm = builtin.cpu.arch == .aarch64 and
+        @sizeOf(c.basic26_Value) == 16 and
+        @offsetOf(c.basic26_Value, "type") == 0 and
+        @offsetOf(c.basic26_Value, "as") == 8;
+
+    if (comptime !use_asm) {
+        return null;
+    }
+
+    if (ops.len - ip < 4 or
+        ops[ip + 1].code != c.BASIC26_OPCODE_LOAD or
+        ops[ip + 2].code != c.BASIC26_OPCODE_LT or
+        ops[ip + 3].code != c.BASIC26_OPCODE_JUMP_IF_FALSE or
+        state.sp + 2 > state.stack.len)
+    {
+        return null;
+    }
+
+    const lhs_id = ops[ip].imm.as_symbol;
+    const rhs_id = ops[ip + 1].imm.as_symbol;
+    const vars = state.vars.items;
+
+    if (lhs_id >= vars.len or rhs_id >= vars.len) {
+        return null;
+    }
+
+    const lhs = &vars[lhs_id];
+    const rhs = &vars[rhs_id];
+
+    if (lhs.type != c.BASIC26_VALUE_TYPE_INT or rhs.type != c.BASIC26_VALUE_TYPE_INT) {
+        return null;
+    }
+
+    const next_ip = asm volatile (
+        \\ldr x9, [%[lhs], #8]
+        \\ldr x10, [%[rhs], #8]
+        \\cmp x9, x10
+        \\csel %[next_ip], %[continued], %[target], lt
+        : [next_ip] "=&r" (-> usize),
+        : [lhs] "r" (lhs),
+          [rhs] "r" (rhs),
+          [continued] "r" (ip + 4),
+          [target] "r" (ops[ip + 3].imm.as_address),
+        : .{ .x9 = true, .x10 = true, .memory = true });
+
+    return next_ip;
+}
+
 const Vm = struct {
     allocator: Allocator,
     strings: Strings = .init(),
-    function_callbacks: std.AutoHashMapUnmanaged(c.basic26_SymbolId, c.basic26_FunctionCallback) = .empty,
+    function_callbacks: std.ArrayList(?c.basic26_FunctionCallback) = .empty,
 
     pub inline fn init(allocator: Allocator) Vm {
         return .{ .allocator = allocator };
@@ -316,66 +560,18 @@ const Vm = struct {
                 }
             },
             c.BASIC26_OPCODE_ADD => {
-                const rhs = state.pop() orelse {
-                    return .{ .err = ExecuteError.StackUnderflow };
-                };
-
-                const lhs = state.pop() orelse {
-                    return .{ .err = ExecuteError.StackUnderflow };
-                };
-
-                if (lhs.type == c.BASIC26_VALUE_TYPE_INT and rhs.type == c.BASIC26_VALUE_TYPE_INT) {
-                    state.push(Value.fromInt(lhs.as.int_val +% rhs.as.int_val)) catch {
-                        return .{ .err = ExecuteError.StackOverflow };
-                    };
-                } else if (lhs.type == c.BASIC26_VALUE_TYPE_FLOAT and rhs.type == c.BASIC26_VALUE_TYPE_FLOAT) {
-                    state.push(Value.fromFloat(lhs.as.float_val + rhs.as.float_val)) catch {
-                        return .{ .err = ExecuteError.StackOverflow };
-                    };
-                } else {
-                    return .{ .err = ExecuteError.TypeMismatch };
+                if (executeArithmetic(state, .add)) |err| {
+                    return .{ .err = err };
                 }
             },
             c.BASIC26_OPCODE_SUB => {
-                const rhs = state.pop() orelse {
-                    return .{ .err = ExecuteError.StackUnderflow };
-                };
-
-                const lhs = state.pop() orelse {
-                    return .{ .err = ExecuteError.StackUnderflow };
-                };
-
-                if (lhs.type == c.BASIC26_VALUE_TYPE_INT and rhs.type == c.BASIC26_VALUE_TYPE_INT) {
-                    state.push(Value.fromInt(lhs.as.int_val -% rhs.as.int_val)) catch {
-                        return .{ .err = ExecuteError.StackOverflow };
-                    };
-                } else if (lhs.type == c.BASIC26_VALUE_TYPE_FLOAT and rhs.type == c.BASIC26_VALUE_TYPE_FLOAT) {
-                    state.push(Value.fromFloat(lhs.as.float_val - rhs.as.float_val)) catch {
-                        return .{ .err = ExecuteError.StackOverflow };
-                    };
-                } else {
-                    return .{ .err = ExecuteError.TypeMismatch };
+                if (executeArithmetic(state, .sub)) |err| {
+                    return .{ .err = err };
                 }
             },
             c.BASIC26_OPCODE_MUL => {
-                const rhs = state.pop() orelse {
-                    return .{ .err = ExecuteError.StackUnderflow };
-                };
-
-                const lhs = state.pop() orelse {
-                    return .{ .err = ExecuteError.StackUnderflow };
-                };
-
-                if (lhs.type == c.BASIC26_VALUE_TYPE_INT and rhs.type == c.BASIC26_VALUE_TYPE_INT) {
-                    state.push(Value.fromInt(lhs.as.int_val *% rhs.as.int_val)) catch {
-                        return .{ .err = ExecuteError.StackOverflow };
-                    };
-                } else if (lhs.type == c.BASIC26_VALUE_TYPE_FLOAT and rhs.type == c.BASIC26_VALUE_TYPE_FLOAT) {
-                    state.push(Value.fromFloat(lhs.as.float_val * rhs.as.float_val)) catch {
-                        return .{ .err = ExecuteError.StackOverflow };
-                    };
-                } else {
-                    return .{ .err = ExecuteError.TypeMismatch };
+                if (executeArithmetic(state, .mul)) |err| {
+                    return .{ .err = err };
                 }
             },
             c.BASIC26_OPCODE_DIV => {
@@ -726,7 +922,13 @@ const Vm = struct {
                     return .{ .err = ExecuteError.StackUnderflow };
                 }
 
-                const callback = this.function_callbacks.get(op.imm.as_symbol) orelse {
+                const function_id = op.imm.as_symbol;
+
+                if (function_id >= this.function_callbacks.items.len) {
+                    return .{ .err = ExecuteError.UndefinedFunction };
+                }
+
+                const callback = this.function_callbacks.items[function_id] orelse {
                     return .{ .err = ExecuteError.UndefinedFunction };
                 };
 
@@ -770,7 +972,7 @@ export fn basic26_Vm_create(
     std.debug.assert(out != null);
 
     var allocator = if (c_allocator == null)
-        if (comptime builtin.mode == .Debug and builtin.os.tag != .freestanding)
+        if (comptime builtin.mode == .debug and builtin.os.tag != .freestanding)
             Allocator.fromDebug()
         else
             Allocator.fromDefault()
@@ -913,9 +1115,20 @@ export fn basic26_Vm_register_function(
 
     const vm: *Vm = @ptrCast(@alignCast(c_vm.?));
 
-    vm.function_callbacks.put(vm.allocator.allocator(), options.?.name, options.?.callback) catch {
-        return c.BASIC26_RESULT_OUT_OF_MEMORY;
-    };
+    const function_id = options.?.name;
+    const callbacks = &vm.function_callbacks;
+
+    if (function_id >= callbacks.items.len) {
+        const new_len = std.math.add(usize, function_id, 1) catch {
+            return c.BASIC26_RESULT_OUT_OF_MEMORY;
+        };
+
+        callbacks.appendNTimes(vm.allocator.allocator(), null, new_len - callbacks.items.len) catch {
+            return c.BASIC26_RESULT_OUT_OF_MEMORY;
+        };
+    }
+
+    callbacks.items[function_id] = options.?.callback;
 
     return c.BASIC26_RESULT_OK;
 }
@@ -927,7 +1140,9 @@ export fn basic26_Vm_unregister_function(
     std.debug.assert(c_vm != null);
 
     const vm: *Vm = @ptrCast(@alignCast(c_vm.?));
-    _ = vm.function_callbacks.remove(symbol_id);
+    if (symbol_id < vm.function_callbacks.items.len) {
+        vm.function_callbacks.items[symbol_id] = null;
+    }
 }
 
 export fn basic26_RunLimits_zeroed() callconv(.c) c.basic26_RunLimits {
@@ -1032,6 +1247,29 @@ fn RunLoop(comptime check_ops_limit: bool, comptime check_time_limit: bool) type
                 }
 
                 const op = script.ops.items[state.ip];
+
+                if (comptime !check_ops_limit and !check_time_limit and builtin.cpu.arch == .aarch64) {
+                    if (op.code == c.BASIC26_OPCODE_LOAD) {
+                        if (executeFusedLessThanJump(state, script.ops.items, state.ip)) |next_ip| {
+                            state.ip = next_ip;
+                            ops_executed += 4;
+                            continue;
+                        }
+
+                        if (executeFusedAdd(state, script.ops.items, state.ip)) {
+                            state.ip += 4;
+                            ops_executed += 4;
+                            continue;
+                        }
+
+                        if (executeFusedMove(state, script.ops.items, state.ip)) {
+                            state.ip += 2;
+                            ops_executed += 2;
+                            continue;
+                        }
+                    }
+                }
+
                 const prev_ip = state.ip;
 
                 state.ip += 1;
