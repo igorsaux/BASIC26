@@ -3025,7 +3025,7 @@ export fn basic26_DebugInfo_remove_source_pos(
     return c.BASIC26_RESULT_OK;
 }
 
-export fn basic26_Script_count_source_pos(
+export fn basic26_DebugInfo_count_source_pos(
     c_debug_info: ?*const c.basic26_DebugInfo,
 ) callconv(.c) usize {
     std.debug.assert(c_debug_info != null);
@@ -4487,6 +4487,42 @@ test "Get OP pos" {
     try expectEnum(c.BASIC26_RESULT_OK, basic26_DebugInfo_get_source_pos(c_debug_info.?, run_error.ip, &pos));
 
     try std.testing.expectEqual(12, pos);
+}
+
+test "Debug info source pos count" {
+    var c_vm: ?*c.basic26_Vm = null;
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_Vm_create(&.{ .alloc = null }, &c_vm));
+    defer basic26_Vm_destroy(c_vm.?);
+
+    var c_script: ?*c.basic26_Script = null;
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_Script_create(c_vm.?, &c_script));
+    defer basic26_Script_destroy(c_script.?);
+
+    var c_debug_info: ?*c.basic26_DebugInfo = null;
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_DebugInfo_create(c_vm.?, &c_debug_info));
+    defer basic26_DebugInfo_destroy(c_debug_info.?);
+
+    try std.testing.expectEqual(0, basic26_DebugInfo_count_source_pos(c_debug_info.?));
+
+    var compile_error: c.basic26_CompileErrorInfo = .{};
+
+    const SOURCE =
+        \\a = 1
+        \\b = a + 2
+    ;
+
+    try expectEnum(
+        c.BASIC26_RESULT_OK,
+        basic26_Script_compile(c_script.?, &.{
+            .source = SOURCE.ptr,
+            .source_len = SOURCE.len,
+            .limits = &.{},
+            .debug_info = c_debug_info.?,
+        }, &compile_error),
+    );
+
+    try std.testing.expectEqual(6, basic26_Script_count_ops(c_script.?));
+    try std.testing.expectEqual(6, basic26_DebugInfo_count_source_pos(c_debug_info.?));
 }
 
 test "Timeout" {
