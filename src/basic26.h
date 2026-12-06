@@ -944,7 +944,7 @@ extern "C"
      */
     typedef struct basic26_CompileErrorInfo
     {
-        size_t pos;                /**< [out] Byte offset in source where the error occurred. */
+        size_t pos;                /**< [out] Byte offset in the source of the token the error is reported for. For BASIC26_COMPILE_ERROR_UNKNOWN_LABEL it is the `@label` token. */
         basic26_CompileError code; /**< [out] Compilation error code. */
     } basic26_CompileErrorInfo;
 

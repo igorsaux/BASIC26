@@ -1981,6 +1981,8 @@ const PendingJump = struct {
     op_index: usize,
     label_name: []const u8,
     kind: enum { jump, push_address },
+    /// Byte offset of the `@label` token in the source.
+    pos: usize,
 };
 
 const ParserState = struct {
@@ -2083,6 +2085,7 @@ const ParserState = struct {
                         .op_index = jump_idx,
                         .label_name = tok.kind.address_literal,
                         .kind = .push_address,
+                        .pos = line_offset + tok.pos,
                     });
 
                     idx.* += 1;
@@ -2385,6 +2388,7 @@ const ParserState = struct {
                         .op_index = jump_idx,
                         .label_name = label_name,
                         .kind = .jump,
+                        .pos = line_offset + tokens[i.*].pos,
                     });
 
                     i.* += 1;
@@ -2536,13 +2540,17 @@ export fn basic26_Script_compile(
             continue;
         }
 
+        // Token positions are relative to the trimmed line, so both the source map
+        // and the reported error positions have to account for the indentation.
+        const line_start = line_offset + (line.len - std.mem.trimStart(u8, line, "\r\t ").len);
+
         // Tokenize
         var lexer = Lexer.init(clear_line);
         ps.tokens.clearRetainingCapacity();
 
         while (true) {
             const tok = lexer.next() catch |err| {
-                error_out.?.pos = line_offset + lexer.pos;
+                error_out.?.pos = line_start + lexer.pos;
                 error_out.?.code = switch (err) {
                     error.BadStringLiteral => c.BASIC26_COMPILE_ERROR_BAD_STRING_LITERAL,
                     error.BadNumberLiteral => c.BASIC26_COMPILE_ERROR_BAD_NUMBER_LITERAL,
@@ -2576,12 +2584,14 @@ export fn basic26_Script_compile(
             ps.tokens.items,
             &idx,
             options.?.limits.?,
-            line_offset,
+            line_start,
             debug_info,
         );
 
         if (parseLineResult) |_| {} else |err| {
-            error_out.?.pos = line_offset;
+            const token_index = @min(idx, ps.tokens.items.len - 1);
+
+            error_out.?.pos = line_start + ps.tokens.items[token_index].pos;
             error_out.?.code = switch (err) {
                 error.ExpectedOp => c.BASIC26_COMPILE_ERROR_EXPECTED_OP,
                 error.UnknownOperator => c.BASIC26_COMPILE_ERROR_UNKNOWN_OP,
@@ -2596,7 +2606,7 @@ export fn basic26_Script_compile(
     // Resolve pending goto jumps
     for (ps.pending_jumps.items) |pj| {
         const ip = script.labels.get(pj.label_name) orelse {
-            error_out.?.pos = 0;
+            error_out.?.pos = pj.pos;
             error_out.?.code = c.BASIC26_COMPILE_ERROR_UNKNOWN_LABEL;
 
             return c.BASIC26_RESULT_COMPILE_ERROR;
@@ -4523,6 +4533,84 @@ test "Debug info source pos count" {
 
     try std.testing.expectEqual(6, basic26_Script_count_ops(c_script.?));
     try std.testing.expectEqual(6, basic26_DebugInfo_count_source_pos(c_debug_info.?));
+}
+
+test "Compile error positions" {
+    var c_vm: ?*c.basic26_Vm = null;
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_Vm_create(&.{ .alloc = null }, &c_vm));
+    defer basic26_Vm_destroy(c_vm.?);
+
+    var c_script: ?*c.basic26_Script = null;
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_Script_create(c_vm.?, &c_script));
+    defer basic26_Script_destroy(c_script.?);
+
+    var c_debug_info: ?*c.basic26_DebugInfo = null;
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_DebugInfo_create(c_vm.?, &c_debug_info));
+    defer basic26_DebugInfo_destroy(c_debug_info.?);
+
+    var compile_error: c.basic26_CompileErrorInfo = .{};
+
+    const INDENTED =
+        \\a = 1
+        \\    b = a
+    ;
+
+    try expectEnum(
+        c.BASIC26_RESULT_OK,
+        basic26_Script_compile(c_script.?, &.{
+            .source = INDENTED.ptr,
+            .source_len = INDENTED.len,
+            .limits = &.{},
+            .debug_info = c_debug_info.?,
+        }, &compile_error),
+    );
+
+    var pos: usize = 0;
+
+    // Indentation has to be accounted for: `b` starts at 10 and `a` at 14.
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_DebugInfo_get_source_pos(c_debug_info.?, 2, &pos));
+    try std.testing.expectEqual(14, pos);
+
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_DebugInfo_get_source_pos(c_debug_info.?, 3, &pos));
+    try std.testing.expectEqual(10, pos);
+
+    const UNKNOWN_LABEL =
+        \\a = 1
+        \\  GOTO @missing
+    ;
+
+    compile_error = .{};
+
+    try expectEnum(
+        c.BASIC26_RESULT_COMPILE_ERROR,
+        basic26_Script_compile(c_script.?, &.{
+            .source = UNKNOWN_LABEL.ptr,
+            .source_len = UNKNOWN_LABEL.len,
+            .limits = &.{},
+        }, &compile_error),
+    );
+
+    try expectEnum(c.BASIC26_COMPILE_ERROR_UNKNOWN_LABEL, compile_error.code);
+    try std.testing.expectEqual(14, compile_error.pos);
+
+    const BAD_EXPR =
+        \\a = 1
+        \\  b = )
+    ;
+
+    compile_error = .{};
+
+    try expectEnum(
+        c.BASIC26_RESULT_COMPILE_ERROR,
+        basic26_Script_compile(c_script.?, &.{
+            .source = BAD_EXPR.ptr,
+            .source_len = BAD_EXPR.len,
+            .limits = &.{},
+        }, &compile_error),
+    );
+
+    try expectEnum(c.BASIC26_COMPILE_ERROR_SYNTAX, compile_error.code);
+    try std.testing.expectEqual(12, compile_error.pos);
 }
 
 test "Timeout" {
