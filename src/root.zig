@@ -770,7 +770,7 @@ export fn basic26_Vm_create(
     std.debug.assert(out != null);
 
     var allocator = if (c_allocator == null)
-        if (comptime builtin.mode == .Debug and builtin.os.tag != .freestanding)
+        if (comptime builtin.mode == .debug and builtin.os.tag != .freestanding)
             Allocator.fromDebug()
         else
             Allocator.fromDefault()
@@ -1721,7 +1721,7 @@ inline fn isValidSymbol(bytes: []const u8) bool {
 const Script = struct {
     vm: *Vm,
     ops: std.ArrayList(c.basic26_Op) = .empty,
-    labels: std.StringHashMapUnmanaged(usize) = .empty,
+    labels: std.StringArrayHashMapUnmanaged(usize) = .empty,
     parser_state: ParserState = .{},
 
     pub inline fn init(vm: *Vm) Script {
@@ -1730,8 +1730,45 @@ const Script = struct {
 
     pub inline fn deinit(this: *Script, allocator: std.mem.Allocator) void {
         this.ops.deinit(allocator);
+        this.clearLabels(allocator);
         this.labels.deinit(allocator);
         this.parser_state.deinit(allocator);
+    }
+
+    /// Frees every owned label name and empties the table, keeping its capacity.
+    pub inline fn clearLabels(this: *Script, allocator: std.mem.Allocator) void {
+        for (this.labels.keys()) |name| {
+            allocator.free(name);
+        }
+
+        this.labels.clearRetainingCapacity();
+    }
+
+    /// Creates or overwrites a label, taking an owned copy of its name. The
+    /// caller does not have to keep `name` alive.
+    pub inline fn putLabel(this: *Script, allocator: std.mem.Allocator, name: []const u8, ip: usize) error{OutOfMemory}!void {
+        const gop = try this.labels.getOrPut(allocator, name);
+
+        if (gop.found_existing) {
+            gop.value_ptr.* = ip;
+
+            return;
+        }
+
+        errdefer _ = this.labels.orderedRemove(name);
+
+        gop.key_ptr.* = try allocator.dupe(u8, name);
+        gop.value_ptr.* = ip;
+    }
+
+    pub inline fn removeLabel(this: *Script, allocator: std.mem.Allocator, name: []const u8) bool {
+        if (this.labels.fetchOrderedRemove(name)) |removed| {
+            allocator.free(removed.key);
+
+            return true;
+        }
+
+        return false;
     }
 
     pub const ParseError = error{
@@ -2166,7 +2203,7 @@ const ParserState = struct {
 
         // Label definition: `name:`
         if (tokens[0].kind == .ident and tokens.len > 1 and tokens[1].kind == .colon) {
-            try script.labels.put(allocator, tokens[0].kind.ident, script.ops.items.len);
+            try script.putLabel(allocator, tokens[0].kind.ident, script.ops.items.len);
 
             i.* += 2;
         } else if (tokens[0].kind == .keyword) {
@@ -2446,7 +2483,7 @@ export fn basic26_Script_clear(
     }
 
     if (options.?.clear_labels) {
-        script.labels.clearRetainingCapacity();
+        script.clearLabels(script.vm.allocator.allocator());
     }
 }
 
@@ -2482,7 +2519,7 @@ export fn basic26_Script_compile(
         debug_info.?.ops_source_map.clearRetainingCapacity();
     }
 
-    script.labels.clearRetainingCapacity();
+    script.clearLabels(alloc);
 
     var ps = &script.parser_state;
     ps.ctrl_stack.clearRetainingCapacity();
@@ -2733,7 +2770,7 @@ export fn basic26_Script_set_label(
     const script: *Script = @ptrCast(@alignCast(c_script.?));
     const label_name = name.?[0..name_len];
 
-    script.labels.put(script.vm.allocator.allocator(), label_name, ip) catch {
+    script.putLabel(script.vm.allocator.allocator(), label_name, ip) catch {
         return c.BASIC26_RESULT_OUT_OF_MEMORY;
     };
 
@@ -2751,7 +2788,7 @@ export fn basic26_Script_remove_label(
     const script: *Script = @ptrCast(@alignCast(c_script.?));
     const label_name = name.?[0..name_len];
 
-    if (script.labels.remove(label_name)) {
+    if (script.removeLabel(script.vm.allocator.allocator(), label_name)) {
         return c.BASIC26_RESULT_OK;
     }
 
@@ -2766,6 +2803,36 @@ export fn basic26_Script_count_labels(
     const script: *const Script = @ptrCast(@alignCast(c_script.?));
 
     return script.labels.count();
+}
+
+export fn basic26_Script_label_next(
+    c_script: ?*const c.basic26_Script,
+    cursor: ?*usize,
+    out_name: ?*?[*]const u8,
+    out_name_len: ?*usize,
+    out_ip: ?*usize,
+) callconv(.c) bool {
+    std.debug.assert(c_script != null);
+    std.debug.assert(cursor != null);
+    std.debug.assert(out_name != null);
+    std.debug.assert(out_name_len != null);
+    std.debug.assert(out_ip != null);
+
+    const script: *const Script = @ptrCast(@alignCast(c_script.?));
+    const index = cursor.?.*;
+
+    if (index >= script.labels.count()) {
+        return false;
+    }
+
+    const name = script.labels.keys()[index];
+
+    out_name.?.* = name.ptr;
+    out_name_len.?.* = name.len;
+    out_ip.?.* = script.labels.values()[index];
+    cursor.?.* = index + 1;
+
+    return true;
 }
 
 export fn basic26_Script_dump(
@@ -4214,6 +4281,156 @@ test "Address literal" {
     const b_val = try getVar(c_vm.?, c_state.?, "b");
     try std.testing.expect(b_val.type == c.BASIC26_VALUE_TYPE_ADDRESS);
     try std.testing.expectEqual(end_label_ip, b_val.as.address_val);
+}
+
+test "Label iteration" {
+    var c_vm: ?*c.basic26_Vm = null;
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_Vm_create(&.{ .alloc = null }, &c_vm));
+    defer basic26_Vm_destroy(c_vm.?);
+
+    var c_script: ?*c.basic26_Script = null;
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_Script_create(c_vm.?, &c_script));
+    defer basic26_Script_destroy(c_script.?);
+
+    var compile_error: c.basic26_CompileErrorInfo = .{};
+
+    const SOURCE =
+        \\first:
+        \\x = 1
+        \\second:
+        \\GOTO @third
+        \\third:
+        \\y = 2
+    ;
+
+    try expectEnum(
+        c.BASIC26_RESULT_OK,
+        basic26_Script_compile(c_script.?, &.{
+            .source = SOURCE.ptr,
+            .source_len = SOURCE.len,
+            .limits = &.{},
+        }, &compile_error),
+    );
+
+    try std.testing.expectEqual(3, basic26_Script_count_labels(c_script.?));
+
+    var cursor: usize = 0;
+    var name: ?[*]const u8 = null;
+    var name_len: usize = 0;
+    var ip: usize = 0;
+
+    try std.testing.expect(basic26_Script_label_next(c_script.?, &cursor, &name, &name_len, &ip));
+    try std.testing.expectEqualStrings("first", name.?[0..name_len]);
+    try std.testing.expectEqual(0, ip);
+
+    try std.testing.expect(basic26_Script_label_next(c_script.?, &cursor, &name, &name_len, &ip));
+    try std.testing.expectEqualStrings("second", name.?[0..name_len]);
+    try std.testing.expectEqual(2, ip);
+
+    try std.testing.expect(basic26_Script_label_next(c_script.?, &cursor, &name, &name_len, &ip));
+    try std.testing.expectEqualStrings("third", name.?[0..name_len]);
+    try std.testing.expectEqual(3, ip);
+
+    try std.testing.expect(!basic26_Script_label_next(c_script.?, &cursor, &name, &name_len, &ip));
+
+    // Overwriting a label keeps its place in the iteration order.
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_Script_set_label(c_script.?, "second", "second".len, 4));
+
+    cursor = 0;
+    try std.testing.expect(basic26_Script_label_next(c_script.?, &cursor, &name, &name_len, &ip));
+    try std.testing.expectEqualStrings("first", name.?[0..name_len]);
+    try std.testing.expect(basic26_Script_label_next(c_script.?, &cursor, &name, &name_len, &ip));
+    try std.testing.expectEqualStrings("second", name.?[0..name_len]);
+    try std.testing.expectEqual(4, ip);
+
+    // A label created by the host is appended after the compiled ones.
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_Script_set_label(c_script.?, "host", "host".len, 1));
+
+    cursor = 0;
+    try std.testing.expect(basic26_Script_label_next(c_script.?, &cursor, &name, &name_len, &ip));
+    try std.testing.expectEqualStrings("first", name.?[0..name_len]);
+    try std.testing.expect(basic26_Script_label_next(c_script.?, &cursor, &name, &name_len, &ip));
+    try std.testing.expectEqualStrings("second", name.?[0..name_len]);
+    try std.testing.expect(basic26_Script_label_next(c_script.?, &cursor, &name, &name_len, &ip));
+    try std.testing.expectEqualStrings("third", name.?[0..name_len]);
+    try std.testing.expect(basic26_Script_label_next(c_script.?, &cursor, &name, &name_len, &ip));
+    try std.testing.expectEqualStrings("host", name.?[0..name_len]);
+    try std.testing.expectEqual(1, ip);
+    try std.testing.expect(!basic26_Script_label_next(c_script.?, &cursor, &name, &name_len, &ip));
+
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_Script_remove_label(c_script.?, "second", "second".len));
+    try expectEnum(c.BASIC26_RESULT_NOT_FOUND, basic26_Script_remove_label(c_script.?, "second", "second".len));
+    try std.testing.expectEqual(3, basic26_Script_count_labels(c_script.?));
+}
+
+test "Labels own their names" {
+    var c_vm: ?*c.basic26_Vm = null;
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_Vm_create(&.{ .alloc = null }, &c_vm));
+    defer basic26_Vm_destroy(c_vm.?);
+
+    var c_script: ?*c.basic26_Script = null;
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_Script_create(c_vm.?, &c_script));
+    defer basic26_Script_destroy(c_script.?);
+
+    var compile_error: c.basic26_CompileErrorInfo = .{};
+
+    {
+        const source = try std.testing.allocator.dupe(u8, "entry:\nx = 1\n");
+
+        try expectEnum(
+            c.BASIC26_RESULT_OK,
+            basic26_Script_compile(c_script.?, &.{
+                .source = source.ptr,
+                .source_len = source.len,
+                .limits = &.{},
+            }, &compile_error),
+        );
+
+        // The script must not borrow label names from the source buffer.
+        std.testing.allocator.free(source);
+    }
+
+    var ip: usize = 0;
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_Script_get_label(c_script.?, "entry", "entry".len, &ip));
+    try std.testing.expectEqual(0, ip);
+
+    var cursor: usize = 0;
+    var name: ?[*]const u8 = null;
+    var name_len: usize = 0;
+    var label_ip: usize = 0;
+
+    try std.testing.expect(basic26_Script_label_next(c_script.?, &cursor, &name, &name_len, &label_ip));
+    try std.testing.expectEqualStrings("entry", name.?[0..name_len]);
+    try std.testing.expectEqual(0, label_ip);
+
+    {
+        const label_name = try std.testing.allocator.dupe(u8, "host_label");
+
+        try expectEnum(
+            c.BASIC26_RESULT_OK,
+            basic26_Script_set_label(c_script.?, label_name.ptr, label_name.len, 2),
+        );
+
+        std.testing.allocator.free(label_name);
+    }
+
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_Script_get_label(c_script.?, "host_label", "host_label".len, &ip));
+    try std.testing.expectEqual(2, ip);
+
+    // Recompiling drops the previous labels and their names.
+    try expectEnum(
+        c.BASIC26_RESULT_OK,
+        basic26_Script_compile(c_script.?, &.{
+            .source = "other:",
+            .source_len = "other:".len,
+            .limits = &.{},
+        }, &compile_error),
+    );
+
+    try std.testing.expectEqual(1, basic26_Script_count_labels(c_script.?));
+    try expectEnum(c.BASIC26_RESULT_NOT_FOUND, basic26_Script_get_label(c_script.?, "entry", "entry".len, &ip));
+    try expectEnum(c.BASIC26_RESULT_NOT_FOUND, basic26_Script_get_label(c_script.?, "host_label", "host_label".len, &ip));
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_Script_get_label(c_script.?, "other", "other".len, &ip));
 }
 
 test "Get OP pos" {

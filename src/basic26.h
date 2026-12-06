@@ -1190,6 +1190,9 @@ extern "C"
      * If a label with the given name already exists, its IP is updated. Otherwise,
      * a new label is created.
      *
+     * The script stores its own copy of the name, so the caller does not have to
+     * keep the name bytes alive.
+     *
      * @param [in] script    The script instance.
      * @param [in] name      Pointer to the label name string.
      * @param [in] name_len  Length of the label name in bytes.
@@ -1215,6 +1218,38 @@ extern "C"
      * @return The number of labels.
      */
     BASIC26_API size_t BASIC26_API_CALL basic26_Script_count_labels(const basic26_Script *BASIC26_NONNULL script);
+
+    /**
+     * @brief Iterates over the labels defined in a script.
+     *
+     * Labels are returned one by one in definition order, which makes the
+     * iteration deterministic for a given source. The returned name points into
+     * the script and stays valid until the label is removed or the script is
+     * cleared or destroyed.
+     *
+     * To start a new iteration, set `cursor` to 0. Every successful call advances
+     * `cursor` by one; the iteration ends when the function returns false.
+     *
+     * Typical usage:
+     * @code
+     *   size_t cursor = 0;
+     *   const uint8_t *name = NULL;
+     *   size_t name_len = 0;
+     *   size_t ip = 0;
+     *   while (basic26_Script_label_next(script, &cursor, &name, &name_len, &ip)) {
+     *       // use 'name', 'name_len' and 'ip' here
+     *   }
+     * @endcode
+     *
+     * @param [in]     script       The script instance.
+     * @param [in,out] cursor       Iteration cursor; set it to 0 to start over.
+     * @param [out]    out_name     Receives a pointer to the label name.
+     * @param [out]    out_name_len Receives the length of the label name in bytes.
+     * @param [out]    out_ip       Receives the instruction pointer of the label.
+     * @return true if a label was written to the output parameters, false if the
+     *         iteration has no more labels to yield.
+     */
+    BASIC26_API bool BASIC26_API_CALL basic26_Script_label_next(const basic26_Script *BASIC26_NONNULL script, size_t *BASIC26_NONNULL cursor, const uint8_t *BASIC26_NONNULL *BASIC26_NONNULL out_name, size_t *BASIC26_NONNULL out_name_len, size_t *BASIC26_NONNULL out_ip);
 
     /**
      * @brief Dumps the script bytecode to a human-readable string.
