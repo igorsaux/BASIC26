@@ -1459,9 +1459,11 @@ const Lexer = struct {
     src: []const u8,
     pos: usize,
     expect_value: bool,
+    /// True until the first token of the line has been produced.
+    first_token: bool,
 
     pub inline fn init(src: []const u8) Lexer {
-        return .{ .src = src, .pos = 0, .expect_value = true };
+        return .{ .src = src, .pos = 0, .expect_value = true, .first_token = true };
     }
 
     inline fn skipWhitespace(this: *Lexer) void {
@@ -1482,6 +1484,13 @@ const Lexer = struct {
     }
 
     pub fn next(this: *Lexer) Script.ParseError!Token {
+        const token = try this.nextToken();
+        this.first_token = false;
+
+        return token;
+    }
+
+    fn nextToken(this: *Lexer) Script.ParseError!Token {
         this.skipWhitespace();
 
         if (this.pos >= this.src.len) {
@@ -1560,7 +1569,12 @@ const Lexer = struct {
                 return .init(.{ .keyword = kw }, start);
             }
 
-            this.expect_value = false;
+            // A line that starts with an identifier is a call, an assignment or
+            // a label, and a value comes next in all three cases: the first
+            // argument of the call, the right side of the assignment or the
+            // colon of the label. Without this the leading minus of a first
+            // argument is read as a binary subtraction.
+            this.expect_value = this.first_token;
 
             if (is_address_literal) {
                 return .init(.{ .address_literal = word }, start);
@@ -3944,6 +3958,118 @@ test "Functions" {
 
     try std.testing.expectEqual(true, ud.was_called);
     try std.testing.expectEqual(true, ud.arg_count_ok);
+}
+
+test "Negative first argument of a call" {
+    const Callback = struct {
+        pub const UserData = struct {
+            count: usize = 0,
+            argc: [3]usize = undefined,
+            first: [3]c.basic26_Value = undefined,
+        };
+
+        pub const NAME: []const u8 = "FOO";
+
+        pub fn callback(
+            info: ?*const c.basic26_CallInfo,
+            argc: usize,
+            argv: ?[*]const c.basic26_Value,
+        ) callconv(.c) c.basic26_FunctionResult {
+            const ud: *UserData = @ptrCast(@alignCast(info.?.userdata));
+
+            if (ud.count < ud.argc.len) {
+                ud.argc[ud.count] = argc;
+                ud.first[ud.count] = argv.?[0];
+            }
+
+            ud.count += 1;
+
+            return c.BASIC26_FUNCTION_RESULT_OK;
+        }
+    };
+
+    var c_vm: ?*c.basic26_Vm = null;
+    try expectEnum(
+        c.BASIC26_RESULT_OK,
+        basic26_Vm_create(&.{ .alloc = null }, &c_vm),
+    );
+    defer basic26_Vm_destroy(c_vm.?);
+
+    var c_state: ?*c.basic26_State = null;
+    try expectEnum(
+        c.BASIC26_RESULT_OK,
+        basic26_State_create(c_vm.?, &c_state),
+    );
+    defer basic26_State_destroy(c_state.?);
+
+    var c_script: ?*c.basic26_Script = null;
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_Script_create(c_vm.?, &c_script));
+    defer basic26_Script_destroy(c_script.?);
+
+    var compile_error: c.basic26_CompileErrorInfo = .{};
+
+    const SOURCE =
+        \\a = 4
+        \\FOO -1.5
+        \\FOO -a
+        \\FOO -NAN
+    ;
+
+    try expectEnum(
+        c.BASIC26_RESULT_OK,
+        basic26_Script_compile(c_script.?, &.{
+            .source = SOURCE.ptr,
+            .source_len = SOURCE.len,
+            .limits = &.{},
+        }, &compile_error),
+    );
+
+    try setVar(c_vm.?, c_state.?, "a", .{ .type = c.BASIC26_VALUE_TYPE_NULL });
+
+    var function_name: c.basic26_SymbolId = undefined;
+    try expectEnum(c.BASIC26_RESULT_OK, basic26_Vm_get_string_id(
+        c_vm.?,
+        Callback.NAME.ptr,
+        Callback.NAME.len,
+        true,
+        &function_name,
+    ));
+
+    try expectEnum(
+        c.BASIC26_RESULT_OK,
+        basic26_Vm_register_function(c_vm.?, &.{
+            .name = function_name,
+            .callback = Callback.callback,
+        }),
+    );
+
+    var ud: Callback.UserData = .{};
+
+    var run_error: c.basic26_RuntimeErrorInfo = .{};
+    try expectEnum(
+        c.BASIC26_RESULT_OK,
+        basic26_Vm_run(c_vm.?, &.{
+            .state = c_state.?,
+            .script = c_script.?,
+            .limits = &.{},
+            .userdata = &ud,
+        }, &run_error),
+    );
+
+    try std.testing.expectEqual(@as(usize, 3), ud.count);
+
+    for (ud.argc) |argc| {
+        try std.testing.expectEqual(@as(usize, 1), argc);
+    }
+
+    try std.testing.expect(ud.first[0].type == c.BASIC26_VALUE_TYPE_FLOAT);
+    try std.testing.expectEqual(-1.5, ud.first[0].as.float_val);
+
+    try std.testing.expect(ud.first[1].type == c.BASIC26_VALUE_TYPE_INT);
+    try std.testing.expectEqual(-4, ud.first[1].as.int_val);
+
+    try std.testing.expect(ud.first[2].type == c.BASIC26_VALUE_TYPE_FLOAT);
+    try std.testing.expect(std.math.isNan(ud.first[2].as.float_val));
 }
 
 test "Symbol literal" {
